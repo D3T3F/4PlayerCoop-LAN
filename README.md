@@ -6,6 +6,8 @@ Experience GTA VI Story Mode with up to three friends through shared-screen coop
 
 > **Using LarpCity 1.2.4?** `v2.0.0` targets **VODKA v0.7.3** (the successor to LARP) and is **not compatible with LARP v1.2.4**. If you still play on LarpCity 1.2.4, use [4PlayersCoop v1.1.0](https://github.com/vyksav/4PlayersCoop/releases/tag/v1.1.0).
 
+> **LAN fork (experimental).** This fork adds a **LAN** page to the F8 menu so players on the same network can host, find and join each other, with each PC running its own game and showing the others as stand-in characters. It is untested in the real game. See [docs/LAN.md](docs/LAN.md). The original project is [vyksav/4PlayersCoop](https://github.com/vyksav/4PlayersCoop).
+
 [Screenshots & video](#screenshots--gameplay-video) · [Installation](#clean-installation) · [Upgrading from v1.1.0](#upgrading-from-v110-larpcity-124) · [Full controls](CONTROLS.md) · [Changelog](CHANGELOG.md) · [Support](#support-and-bug-reports)
 
 ![Shared-screen co-op in GTA VI Story Mode](docs/GTAVI-Coop-Image1.jpg)
