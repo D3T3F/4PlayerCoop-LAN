@@ -2,6 +2,7 @@
 #include "coop_camera_view.h"
 #include "coop_menu.h"
 #include "coop_input_bridge.h"
+#include "coop_net_api.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -1094,6 +1096,14 @@ struct Removal {
 };
 std::vector<Removal> removals;
 
+// Stand-in actors for remote LAN players. Every targeting check treats them as teammates.
+std::vector<Ref> g_netGhostActors;
+
+bool is_net_ghost(Ref actor) {
+    return valid(actor) && std::any_of(g_netGhostActors.begin(), g_netGhostActors.end(),
+                                       [actor](Ref other) { return same(actor, other); });
+}
+
 bool cleaning(std::size_t slot) {
     return find_active_clone(removals, slot) != removals.end();
 }
@@ -1330,7 +1340,12 @@ struct PendingSpawn {
     }
 };
 
+// True while a LAN stand-in is being created. Spawn results are matched through shared task
+// pins, so a local clone must not be created at the same time.
+bool g_netGhostSpawning = false;
+
 auto next_spawn(std::vector<PendingSpawn>& queue) {
+    if (g_netGhostSpawning) return queue.end();
     // An uncertain or slow request still owns its slot. Other slots can
     // proceed independently because each accepts only its own task result.
     for (auto& spawn : queue) {
@@ -3244,6 +3259,7 @@ std::optional<int> free_passenger_seat(Ref vehicle, bool hasSeatFree,
 bool is_ally_ped(Ref ped, Ref player, const std::vector<CloneSlot>& clones, Ref self = {}) {
     if (!valid(ped) || same(ped, self)) return false;
     if (valid(player) && same(ped, player)) return true;
+    if (is_net_ghost(ped)) return true;
     return std::any_of(clones.begin(), clones.end(),
                        [ped](const CloneSlot& c) { return same(c.actor, ped); });
 }
@@ -3593,6 +3609,239 @@ Vec3 spot_near_player(Ref player, bool hasForward, int cloneIdx) {
     pos.y += fy * 2.5f + ry * side;
     return pos;
 }
+
+// ---- LAN players ---------------------------------------------------------------------
+// Each remote player is a stand-in ped. It is created with the same task-pinned clone
+// spawn the local clones use, then steered from interpolated network state: it walks
+// with the clone navmesh task, and is teleported when it falls far behind or when its
+// owner is in a vehicle (remote vehicles do not exist on this machine).
+struct GhostEnv {
+    Ref player{};
+    std::uint64_t now = 0;
+    bool canSpawn = false; // no local clone spawn is in flight
+    bool hasClearTask = false, hasStand = false, hasWalk = false;
+    bool hasDesHeading = false, hasDesBlend = false, hasHeading = false, hasNoOffset = false;
+    const RemovalSupport* cleanup = nullptr;
+    std::function<void(Ref)> lockAi;
+    std::function<bool(Ref)> trackedByClones;
+};
+
+class NetGhosts {
+public:
+    bool Active() const {
+        for (const auto& g : ghosts_) {
+            if (valid(g.actor) || g.spawning || g.removal) return true;
+        }
+        return false;
+    }
+
+    void Tick(const coop_net_api::Link& link, const GhostEnv& env) {
+        const bool online = link.Running() && link.Connected();
+        bool spawnBusy = false;
+        for (const auto& g : ghosts_) spawnBusy = spawnBusy || g.spawning;
+        for (int id = 0; id < coop_net_api::kMaxPlayers; ++id) {
+            Ghost& g = ghosts_[static_cast<std::size_t>(id)];
+            coop_net_api::PlayerState state;
+            char name[17]{};
+            const bool wanted = online && id != link.LocalId() && link.Sample(id, env.now, state, name);
+
+            if (g.removal) {
+                if (poll_removal(*g.removal, env.player, *env.cleanup, env.now)) {
+                    Log("LAN player %d: stand-in removed", id);
+                    Forget(g);
+                } else if (g.removal->removalFailed) {
+                    Log("LAN player %d: stand-in cleanup timed out; it may stay in the world", id);
+                    // Stay on the ally list: the ped may still exist and must not be targeted.
+                    g.actor = Ref{};
+                    g.removal.reset();
+                    g.moving = false;
+                }
+                continue;
+            }
+            if (g.spawning) {
+                PollSpawn(g, id, env);
+                continue;
+            }
+            if (valid(g.actor)) {
+                if (wanted) Drive(g, id, state, env);
+                else BeginRemoval(g, id, env);
+                continue;
+            }
+            if (wanted && env.canSpawn && !spawnBusy && env.now >= g.nextSpawnMs) {
+                StartSpawn(g, id, state, name, env);
+                spawnBusy = g.spawning;
+            }
+        }
+        g_netGhostSpawning = false;
+        for (const auto& g : ghosts_) g_netGhostSpawning = g_netGhostSpawning || g.spawning;
+    }
+
+private:
+    struct Ghost {
+        Ref actor{};
+        PendingSpawn spawn;
+        bool spawning = false;
+        int failures = 0;
+        std::uint64_t nextSpawnMs = 0;
+        bool moving = false;
+        Vec3 lastGoal{};
+        std::uint64_t lastTaskMs = 0;
+        std::optional<Removal> removal;
+    };
+
+    template <class... Args>
+    static void Log(const char* format, Args... args) {
+        char line[200];
+        std::snprintf(line, sizeof(line), (std::string("story_probe: ") + format).c_str(), args...);
+        shvi::api()->log(line);
+    }
+
+    static void Backoff(Ghost& g, std::uint64_t now) {
+        ++g.failures;
+        g.nextSpawnMs = now + std::min<std::uint64_t>(30000, 3000ull * static_cast<std::uint64_t>(g.failures));
+    }
+
+    static void Forget(Ghost& g) {
+        g_netGhostActors.erase(std::remove_if(g_netGhostActors.begin(), g_netGhostActors.end(),
+                                              [&](Ref other) { return same(other, g.actor); }),
+                               g_netGhostActors.end());
+        g.actor = Ref{};
+        g.removal.reset();
+        g.moving = false;
+    }
+
+    static void BeginRemoval(Ghost& g, int id, const GhostEnv& env) {
+        CloneSlot stand{};
+        stand.actor = g.actor;
+        stand.slotId = 100 + static_cast<std::size_t>(id); // never collides with clone slots 0..2
+        g.removal.emplace(stand, Cleanup::Remove, env.now);
+        Log("LAN player %d: removing stand-in", id);
+    }
+
+    static void StartSpawn(Ghost& g, int id, const coop_net_api::PlayerState& s, const char* name,
+                           const GhostEnv& env) {
+        const Vec3 position{s.x, s.y, s.z};
+        if (!finite(position)) return;
+        // First try the remote player's own model, then fall back to a copy of this player's.
+        // The model comes from the network, so only known story/ambient player models are accepted.
+        std::uint64_t model = 0;
+        if (g.failures == 0) {
+            for (const auto& skin : kStorySkins) {
+                if (skin.fallbackModel != 0 && skin.fallbackModel == s.model) model = s.model;
+            }
+        }
+        const std::size_t slot = id > 0 ? static_cast<std::size_t>(id - 1) : 0;
+        if (start_spawn(g.spawn.sample, env.player, slot, "LAN stand-in spawn requested", model, position)) {
+            g.spawning = true;
+            g.spawn.startMs = env.now;
+            g.spawn.slowReported = false;
+            Log("LAN player %d (%s): creating stand-in", id, name);
+        } else {
+            g.spawn.sample.reset();
+            Backoff(g, env.now);
+        }
+    }
+
+    static void PollSpawn(Ghost& g, int id, const GhostEnv& env) {
+        if (!g.spawn.sample || g.spawn.sample->SpawnPinLost()) {
+            Log("LAN player %d: stand-in spawn lost its task pin", id);
+            g.spawn.sample.reset();
+            g.spawning = false;
+            Backoff(g, env.now);
+            return;
+        }
+        g.spawn.sample->Tick();
+        const Ref confirmed = g.spawn.sample->ConfirmedSpawn();
+        if (valid(confirmed)) {
+            const Ref current = A::PLAYER_PED_ID();
+            const bool playerChecked = dispatched();
+            const bool exists = A::DOES_ENTITY_EXIST(confirmed);
+            if (!playerChecked || !dispatched()) return; // keep the result and check again next tick
+            g.spawn.sample.reset();
+            g.spawning = false;
+            if (!exists || same(confirmed, env.player) || same(confirmed, current) ||
+                (env.trackedByClones && env.trackedByClones(confirmed))) {
+                Log("LAN player %d: stand-in identity check failed", id);
+                Backoff(g, env.now);
+                return;
+            }
+            g.actor = confirmed;
+            g_netGhostActors.push_back(confirmed);
+            if (env.lockAi) env.lockAi(confirmed);
+            if (env.hasClearTask) A::CLEAR_PED_TASKS(confirmed, true, true);
+            if (env.hasStand) A::TASK_STAND_STILL(confirmed, -1);
+            g.failures = 0;
+            g.moving = false;
+            Log("LAN player %d: stand-in READY", id);
+            return;
+        }
+        if (g.spawn.endedWithoutActor()) {
+            Log("LAN player %d: spawn task ended without a ped", id);
+            g.spawn.sample.reset();
+            g.spawning = false;
+            Backoff(g, env.now);
+            return;
+        }
+        if (!g.spawn.slowReported && env.now - g.spawn.startMs >= 6000) {
+            g.spawn.slowReported = true;
+            Log("LAN player %d: still waiting for the stand-in spawn", id);
+        }
+    }
+
+    static void Drive(Ghost& g, int id, const coop_net_api::PlayerState& s, const GhostEnv& env) {
+        const bool exists = A::DOES_ENTITY_EXIST(g.actor);
+        if (!dispatched()) return;
+        if (!exists) {
+            Log("LAN player %d: stand-in disappeared; creating another", id);
+            Forget(g);
+            g.nextSpawnMs = env.now + 2000;
+            return;
+        }
+        const Vec3 current = A::GET_ENTITY_COORDS(g.actor, true);
+        const Vec3 target{s.x, s.y, s.z};
+        if (!dispatched() || !finite(current) || !finite(target)) return;
+        const float dx = target.x - current.x;
+        const float dy = target.y - current.y;
+        const float dz = target.z - current.z;
+        const float flat2 = dx * dx + dy * dy;
+        const float speed = std::hypot(s.vx, s.vy);
+        const bool inVehicle = (s.flags & coop_net_api::kInVehicle) != 0;
+
+        if (inVehicle || flat2 > 36.0f || std::fabs(dz) > 4.0f) {
+            teleport_ped_safe_exact(g.actor, target, env.hasNoOffset);
+            if (env.hasHeading) A::SET_ENTITY_HEADING(g.actor, s.heading);
+            g.moving = false;
+            return;
+        }
+        if (speed > 0.35f || flat2 > 0.8f) {
+            const bool sprint = (s.flags & coop_net_api::kSprinting) != 0 || speed > 4.5f;
+            float pace = sprint ? 3.0f : clampf(0.25f + (speed / 2.4f) * 1.75f, 0.25f, 2.0f);
+            if (flat2 > 6.25f) pace = 3.0f; // well behind: catch up
+            const Vec3 goal{target.x + s.vx * 0.35f, target.y + s.vy * 0.35f, target.z};
+            const float gx = goal.x - g.lastGoal.x;
+            const float gy = goal.y - g.lastGoal.y;
+            if (!env.hasWalk) {
+                teleport_ped_safe_exact(g.actor, target, env.hasNoOffset);
+            } else if (!g.moving || env.now - g.lastTaskMs >= 300 || gx * gx + gy * gy > 1.44f) {
+                A::TASK_GO_TO_COORD_ANY_MEANS(g.actor, goal, pace, Ref{}, false, 0, 0.0f);
+                g.lastGoal = goal;
+                g.lastTaskMs = env.now;
+            }
+            if (env.hasDesBlend) A::SET_PED_DESIRED_MOVE_BLEND_RATIO(g.actor, pace);
+            if (env.hasDesHeading) A::SET_PED_DESIRED_HEADING(g.actor, s.heading);
+            g.moving = true;
+            return;
+        }
+        if (g.moving) {
+            if (env.hasStand) A::TASK_STAND_STILL(g.actor, -1);
+            g.moving = false;
+        }
+        if (env.hasHeading) A::SET_ENTITY_HEADING(g.actor, s.heading);
+        if (flat2 > 0.09f) teleport_ped_safe_exact(g.actor, target, env.hasNoOffset); // settle small drift
+    }
+
+    std::array<Ghost, coop_net_api::kMaxPlayers> ghosts_{};
+};
 
 void update_hud_ready(const std::vector<CloneSlot>& clones,
                       bool camOn, const WinMmPadInfo winmm[kMaxWinMmPads]) {
@@ -4032,18 +4281,32 @@ void run(void*) {
     }};
     const auto is_already_tracked = [&](Ref ped) {
         const auto matches = [ped](const CloneSlot& c) { return same(c.actor, ped); };
-        return detaching(ped) || std::any_of(clones.begin(), clones.end(), matches) ||
+        return detaching(ped) || is_net_ghost(ped) || std::any_of(clones.begin(), clones.end(), matches) ||
             std::any_of(corpses.begin(), corpses.end(), matches);
     };
 
     update_hud_ready(clones, false, winmmPads);
+
+    // LAN presence is opt-in: nothing is opened unless coop.ini sets net_mode.
+    coop_net_api::Link netLink;
+    NetGhosts netGhosts;
+    std::uint64_t netLastSendMs = 0;
+    std::string netNotice; // last LAN result shown on the menu page
+    {
+        // net_mode in coop.ini still auto-starts a session; otherwise LAN stays off until the menu starts it.
+        std::string netInfo;
+        const bool started = netLink.Start(coopIni.string(), &netInfo);
+        api->log(("story_probe: " + netInfo).c_str());
+        if (started) set_status(netInfo.c_str());
+    }
 
     if (coopCam.supported) api->log(g_keyboardRegistered ? "story_probe: Ctrl+6 ready (window keyboard events)"
                                                         : "story_probe: Ctrl+6 ready (keyboard polling)");
 
     while (true) {
         api->script_wait((!removals.empty() || !pendingSpawns.empty() || !pendingSwaps.empty() || !clones.empty() ||
-                          (autoReviveClones && !corpses.empty()) || coopCam.active || menu.IsOpen()) ? 0 : 30);
+                          (autoReviveClones && !corpses.empty()) || coopCam.active || menu.IsOpen() ||
+                          netGhosts.Active() || netLink.Connected()) ? 0 : 30);
 
         const auto tickClock = std::chrono::steady_clock::now();
         std::uint64_t tNow = static_cast<std::uint64_t>(
@@ -4115,6 +4378,59 @@ void run(void*) {
         }
 
         if (!g_keyboardRegistered) poll_hotkeys();
+
+        // ---- LAN presence: publish this player, drive stand-ins for the others ----
+        netLink.ScanPoll(tNow);
+        if (netLink.Running()) {
+            netLink.Poll(tNow);
+            if (netLink.Connected() && tNow - netLastSendMs >= coop_net_api::kSendIntervalMs) {
+                netLastSendMs = tNow;
+                const Vec3 pos = A::GET_ENTITY_COORDS(player, true);
+                if (dispatched() && finite(pos)) {
+                    coop_net_api::PlayerState local;
+                    local.x = pos.x; local.y = pos.y; local.z = pos.z;
+                    if (hasGetHeading) {
+                        const float heading = A::GET_ENTITY_HEADING(player);
+                        if (dispatched() && std::isfinite(heading)) local.heading = heading;
+                    }
+                    if (hasEntityVelocity) {
+                        const Vec3 velocity = shvi::invoke<Vec3>(kGetEntityVelocity, player.lo, player.hi);
+                        if (dispatched() && finite(velocity)) {
+                            local.vx = velocity.x; local.vy = velocity.y; local.vz = velocity.z;
+                        }
+                    }
+                    if (hasInVeh && A::IS_PED_IN_ANY_VEHICLE(player, false, false, true)) {
+                        local.flags |= coop_net_api::kInVehicle;
+                    }
+                    if (std::hypot(local.vx, local.vy) > 4.5f) local.flags |= coop_net_api::kSprinting;
+                    if (ped_is_dead(player, hasIsDead, hasPedDead)) local.flags |= coop_net_api::kDead;
+                    if (hasEntityHealth) {
+                        const int health = A::GET_ENTITY_HEALTH(player);
+                        if (dispatched()) local.health = static_cast<std::uint8_t>(std::clamp(health, 0, 100));
+                    }
+                    local.model = trainer::ModelOf(player);
+                    netLink.Send(local);
+                }
+            }
+        }
+        if (netLink.Running() || netGhosts.Active()) {
+            GhostEnv env;
+            env.player = player;
+            env.now = tNow;
+            env.canSpawn = std::none_of(pendingSpawns.begin(), pendingSpawns.end(),
+                                        [](const PendingSpawn& spawn) { return spawn.sample != nullptr; });
+            env.hasClearTask = hasClearTask;
+            env.hasStand = hasStand;
+            env.hasWalk = hasWalkTask;
+            env.hasDesHeading = hasDesHeading;
+            env.hasDesBlend = hasDesBlend;
+            env.hasHeading = hasHeading;
+            env.hasNoOffset = hasCoordsNoOff;
+            env.cleanup = &cleanupSupport;
+            env.lockAi = [&](Ref ped) { lock_clone_ai(ped, player); };
+            env.trackedByClones = is_already_tracked;
+            netGhosts.Tick(netLink, env);
+        }
 
         if (hasSuppressCrime && friendlyFireEnabled && (!clones.empty() || tNow < suppressCrimeUntil)) {
             constexpr float kCloseCombatRadiusSq = 4.0f * 4.0f;
@@ -4478,6 +4794,39 @@ void run(void*) {
                 view.testingAvailable = view.testingEnabled && has_main_device() && view.hasClones;
                 view.testingTargetIndex = g_demoTarget;
                 view.testingTarget = coop_menu::kPlayerTags.at(g_demoTarget);
+                {
+                    auto& net = view.net;
+                    net.available = true;
+                    net.scanning = netLink.Scanning();
+                    net.notice = netNotice;
+                    net.room = netLink.settings().code.empty() ? "open" : "protected";
+                    net.savedHost = netLink.settings().host;
+                    switch (netLink.state()) {
+                        case coop_net_api::State::Hosting: net.state = coop_menu::NetState::Hosting; break;
+                        case coop_net_api::State::Connecting: net.state = coop_menu::NetState::Connecting; break;
+                        case coop_net_api::State::Connected: net.state = coop_menu::NetState::Connected; break;
+                        default: net.state = coop_menu::NetState::Off; break;
+                    }
+                    net.players = netLink.PlayerNames();
+                    if (net.state == coop_menu::NetState::Hosting) {
+                        static std::vector<std::string> cachedAddresses;
+                        static std::uint64_t cachedAddressesMs = 0;
+                        if (tNow - cachedAddressesMs >= 5000) {
+                            cachedAddressesMs = tNow;
+                            cachedAddresses = netLink.LocalAddresses();
+                        }
+                        for (const auto& address : cachedAddresses) {
+                            if (!net.address.empty()) net.address += ", ";
+                            net.address += address;
+                        }
+                    } else {
+                        net.address = netLink.JoinedAddress();
+                    }
+                    for (const auto& host : netLink.Hosts()) {
+                        net.hosts.push_back({host.name + "  " + host.address + "  " +
+                                             std::to_string(host.players) + "/" + std::to_string(host.maxPlayers)});
+                    }
+                }
                 static std::vector<coop_menu::CharacterChoice> cachedStorySkins;
                 static std::uint64_t cachedStorySkinsMs = 0;
                 if (cachedStorySkins.empty() || tNow - cachedStorySkinsMs >= 10000) {
@@ -4622,6 +4971,46 @@ void run(void*) {
                         }
                         if (!save_coop_setting(coopIni, "infinite_ammo", infiniteAmmo ? "on" : "off"))
                             set_status("Infinite Ammo changed, save failed");
+                        break;
+                    case coop_menu::Operation::NetHost: {
+                        netLink.Stop();
+                        netNotice.clear();
+                        const bool ok = netLink.StartHost(&netNotice);
+                        api->log(("story_probe: " + netNotice).c_str());
+                        set_status(ok ? "LAN: hosting" : "LAN: could not host");
+                        if (ok) netNotice.clear();
+                        break;
+                    }
+                    case coop_menu::Operation::NetScan: {
+                        if (netLink.Scanning()) break;
+                        netNotice.clear();
+                        if (!netLink.ScanStart(tNow)) netNotice = "Could not open the network for searching";
+                        else api->log("story_probe: LAN search started");
+                        break;
+                    }
+                    case coop_menu::Operation::NetJoinHost:
+                    case coop_menu::Operation::NetJoinSaved: {
+                        std::string address = netLink.settings().host;
+                        std::uint16_t port = netLink.settings().port;
+                        if (command->operation == coop_menu::Operation::NetJoinHost) {
+                            const auto hosts = netLink.Hosts();
+                            if (command->slot >= hosts.size()) break;
+                            address = hosts[command->slot].address;
+                            port = hosts[command->slot].port;
+                        }
+                        netLink.Stop();
+                        netNotice.clear();
+                        const bool ok = netLink.StartJoin(address, port, &netNotice);
+                        api->log(("story_probe: " + netNotice).c_str());
+                        set_status(ok ? "LAN: joining..." : "LAN: could not join");
+                        if (ok) netNotice.clear();
+                        break;
+                    }
+                    case coop_menu::Operation::NetDisconnect:
+                        netLink.Stop();
+                        netNotice.clear();
+                        api->log("story_probe: LAN stopped from the menu");
+                        set_status("LAN: disconnected");
                         break;
                     case coop_menu::Operation::ToggleFriendlyFire: {
                         friendlyFireEnabled = !friendlyFireEnabled;

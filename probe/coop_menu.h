@@ -24,7 +24,8 @@ enum class Operation {
     ToggleAppearance, BorrowNearby, BorrowAimed, BorrowQuickNearest, SetCloneCharacter,
     CopyWeaponsToClone, CopyWeaponsToAll, CycleCloneWeapon, SetCloneWeapon,
     ToggleClonePickups, ToggleSharePickups, ToggleFriendlyFire, ToggleCloneRevive, CycleHealthBars, ToggleAmmoDisplay,
-    ToggleInfiniteAmmo, CyclePhoneCamera
+    ToggleInfiniteAmmo, CyclePhoneCamera,
+    NetHost, NetScan, NetJoinHost, NetJoinSaved, NetDisconnect // LAN page; NetJoinHost uses Command::slot as host index
 };
 enum class SlotState { Empty, Creating, Waiting, Untracked, Active, Dead, Removing, Failed };
 
@@ -78,7 +79,33 @@ struct Slot {
     }
 };
 
+// What the LAN page shows. Everything is pre-formatted by the plugin.
+struct NetHostRow {
+    std::string label; // "Alice  192.168.0.10  2/4"
+    bool operator==(const NetHostRow& other) const { return label == other.label; }
+};
+
+enum class NetState { Off, Hosting, Connecting, Connected };
+
+struct NetView {
+    bool available = false;      // false when the transport cannot be used
+    NetState state = NetState::Off;
+    bool scanning = false;
+    std::string room;            // "open" or "protected"
+    std::string address;         // hosting: this PC's address; joined: the host address
+    std::string savedHost;       // net_host from coop.ini, empty if unset
+    std::vector<std::string> players;
+    std::vector<NetHostRow> hosts;
+    std::string notice;          // last result, e.g. "LAN failed to start: ..."
+    bool operator==(const NetView& other) const {
+        return available == other.available && state == other.state && scanning == other.scanning &&
+            room == other.room && address == other.address && savedHost == other.savedHost &&
+            players == other.players && hosts == other.hosts && notice == other.notice;
+    }
+};
+
 struct View {
+    NetView net;
     std::string protagonist;
     std::vector<Device> protagonistDevices;
     std::array<Slot, 3> clones;
@@ -100,7 +127,7 @@ struct View {
     std::size_t testingTargetIndex = 0;
     std::string testingTarget;
     bool operator==(const View& other) const {
-        return protagonist == other.protagonist && protagonistDevices == other.protagonistDevices &&
+        return net == other.net && protagonist == other.protagonist && protagonistDevices == other.protagonistDevices &&
             clones == other.clones && hasClones == other.hasClones &&
             cameraAvailable == other.cameraAvailable && cameraSelected == other.cameraSelected &&
             phoneCameraMode == other.phoneCameraMode &&
@@ -334,6 +361,8 @@ public:
             testing.Section("Requires the co-op input host");
         }
 
+        BuildNetPage(root, view.net);
+
         menu_->RestorePath(path);
         menu_->SetOpen(open);
     }
@@ -375,7 +404,7 @@ public:
 
         const auto& page = menu_->Current();
         const bool isRoot = &page == &menu_->Root();
-        if (isRoot) { style.maxVisible = 15; style.itemHeight *= 12.f / 15.f; }
+        if (isRoot) { style.maxVisible = 16; style.itemHeight *= 12.f / 16.f; } // 16 rows incl. LAN, same panel height
         const auto& items = page.Items();
         const int top = menu_->ScrollTop(style);
         const int shown = std::min(style.maxVisible, static_cast<int>(items.size()) - top);
@@ -386,7 +415,7 @@ public:
         // Share the original root list height between rows and decorative captions.
         struct Group { int first; const char* caption; };
         constexpr Group groups[] = {
-            {0, "P L A Y E R S"}, {5, "D I S P L A Y"}, {9, "G A M E P L A Y"}, {13, "A D V A N C E D"}
+            {0, "P L A Y E R S"}, {5, "D I S P L A Y"}, {9, "G A M E P L A Y"}, {13, "A D V A N C E D"}, {15, "N E T W O R K"}
         };
         constexpr float groupHeight = 0.018f;
         constexpr float groupScale = 0.22f;
@@ -664,6 +693,53 @@ private:
 
     shvi::ui::Page& Button(shvi::ui::Page& page, const std::string& name, Command command) {
         return page.Button(name, [this, command] { command_ = command; });
+    }
+
+    // "LAN" root entry: host a game, find games on the network, join one.
+    void BuildNetPage(shvi::ui::Page& root, const NetView& net) {
+        auto& page = menu_->AddPage("LAN");
+        const char* stateLabel = !net.available ? "Unavailable" :
+            net.state == NetState::Hosting ? "Hosting" :
+            net.state == NetState::Connecting ? "Connecting..." :
+            net.state == NetState::Connected ? "Connected" :
+            net.scanning ? "Searching..." : "Off";
+        const bool on = net.available && net.state != NetState::Off;
+        root.Submenu("LAN", page)
+            .Tag(stateLabel, on ? kTagOn : kTagMuted)
+            .Hint("Play with other PCs on your network (each PC runs its own game)");
+        if (!net.available) {
+            page.Section("LAN is not available in this build");
+            return;
+        }
+        if (!net.notice.empty()) page.Section(net.notice);
+
+        if (net.state == NetState::Off) {
+            Button(page, "Host a game", {Operation::NetHost})
+                .Hint("Other players on your network can find and join you");
+            Button(page, net.scanning ? "Searching the network..." : "Find games on the network", {Operation::NetScan})
+                .Tag(net.scanning ? "..." : "", kTagCreating)
+                .Hint("Looks for hosts using the same room code");
+            if (net.hosts.empty()) {
+                page.Section(net.scanning ? "No games found yet" : "Press Find games to search");
+            } else {
+                page.Section("Games found (press to join)");
+                for (std::size_t i = 0; i < net.hosts.size(); ++i)
+                    Button(page, net.hosts[i].label, {Operation::NetJoinHost, i});
+            }
+            if (!net.savedHost.empty())
+                Button(page, "Join saved address", {Operation::NetJoinSaved}).Tag(net.savedHost, kStatus);
+            page.Section(net.room == "open" ? "Room: open (set net_code in coop.ini to restrict)"
+                                            : "Room: protected by net_code");
+            return;
+        }
+
+        if (net.state == NetState::Hosting) page.Section("Hosting. Friends: Find games on the network");
+        else if (net.state == NetState::Connecting) page.Section("Contacting the host...");
+        else page.Section("Connected to the host");
+        if (!net.address.empty()) page.Section("Address: " + net.address);
+        page.Section(net.players.empty() ? "No other players yet" : "Players:");
+        for (const auto& player : net.players) page.Section("  " + player);
+        Button(page, net.state == NetState::Hosting ? "Stop hosting" : "Disconnect", {Operation::NetDisconnect});
     }
 
     static constexpr shvi::ui::Color kStatus{38, 40, 48, 240};

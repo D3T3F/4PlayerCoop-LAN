@@ -1083,10 +1083,10 @@ void test_parked_car_locks() {
 void test_main_menu_layout() {
     using namespace shvi::ui;
     using coop_menu::Operation;
-    const std::array<const char*, 15> labels{
+    const std::array<const char*, 16> labels{
         "P1", "P2", "P3", "P4", "Reunite team", "Dynamic camera", "Health Bars", "Ammo Display",
         "Phone (Dynamic Cam)", "Weapons & pickups", "Friendly Fire", "Infinite Ammo", "P2-P4 Revive",
-        "Appearance borrowing", "Testing"};
+        "Appearance borrowing", "Testing", "LAN"};
     for (int clones = 0; clones <= 3; ++clones) {
         coop_menu::View view{};
         view.hasClones = clones != 0;
@@ -1095,19 +1095,20 @@ void test_main_menu_layout() {
         coop_menu::Menu menu;
         menu.Update(view);
         menu.Handle(Action::Open);
-        const int total = clones ? 15 : 13;
+        const int total = clones ? 16 : 14;
         auto checkPosition = [&](int n) {
             const auto layout = menu.Layout();
             const auto count = std::to_string(n) + " / " + std::to_string(total);
             expect(std::any_of(layout.begin(), layout.end(), [&](const auto& cmd) { return cmd.text == count; }),
                    "Root counter must track selectable rows only.");
-            constexpr const char* headings[]{"P L A Y E R S", "D I S P L A Y", "G A M E P L A Y", "A D V A N C E D"};
-            constexpr int starts[]{0, 5, 9, 13};
+            constexpr const char* headings[]{"P L A Y E R S", "D I S P L A Y", "G A M E P L A Y", "A D V A N C E D",
+                                             "N E T W O R K"};
+            constexpr int starts[]{0, 5, 9, 13, 15};
             int captions = 0, segments = 0, individual = 0;
             bool footer = false;
             for (const auto& cmd : layout) {
                 if (cmd.kind == DrawCmd::Text && cmd.scale == 0.22f) {
-                    expect(captions < 4 && cmd.text == headings[captions] && cmd.color.a < 255 &&
+                    expect(captions < 5 && cmd.text == headings[captions] && cmd.color.a < 255 &&
                            segments == 2 * captions + 1, "Each muted heading belongs between two line segments.");
                     ++captions;
                 }
@@ -1119,13 +1120,13 @@ void test_main_menu_layout() {
                 }
                 if (cmd.color != Color{255, 255, 255, 76}) continue;
                 const int group = segments / 2;
-                expect(group < 4 && cmd.w > 0 && std::abs(cmd.h - 0.0018f) < 0.000001f &&
-                       std::abs(cmd.y + cmd.h / 2 - (0.180f + starts[group] * (.444f / 15) + group * 0.018f)) < 0.00001f,
+                expect(group < 5 && cmd.w > 0 && std::abs(cmd.h - 0.0018f) < 0.000001f &&
+                       std::abs(cmd.y + cmd.h / 2 - (0.180f + starts[group] * (.426f / 16) + group * 0.018f)) < 0.00001f,
                        "Split dividers must precede the correct rows.");
                 ++segments;
             }
             expect(individual >= 9 && individual <= 11, "Only selection may hide individual dividers.");
-            expect(captions == 4 && segments == 8 && footer, "Headings must fit inside the original list height.");
+            expect(captions == 5 && segments == 10 && footer, "Headings must fit inside the original list height.");
         };
         if (clones) {
             const auto layout = menu.Layout();
