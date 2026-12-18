@@ -6,7 +6,7 @@ Experience GTA VI Story Mode with up to three friends through shared-screen coop
 
 > **Using LarpCity 1.2.4?** `v2.0.0` targets **VODKA v0.7.3** (the successor to LARP) and is **not compatible with LARP v1.2.4**. If you still play on LarpCity 1.2.4, use [4PlayersCoop v1.1.0](https://github.com/vyksav/4PlayersCoop/releases/tag/v1.1.0).
 
-> **LAN fork (experimental).** This fork adds a **LAN** page to the F8 menu so players on the same network can host, find and join each other, with each PC running its own game and showing the others as stand-in characters. It is untested in the real game. See [docs/LAN.md](docs/LAN.md). The original project is [vyksav/4PlayersCoop](https://github.com/vyksav/4PlayersCoop).
+> **LAN fork (experimental).** This fork adds a **LAN** page to the F8 menu so players on the same network can host, find and join each other, with each PC running its own game and showing the others as stand-in characters. It is untested in the real game. See [how to build and use it](#lan-mode-this-fork-experimental) and [docs/LAN.md](docs/LAN.md). The original project is [vyksav/4PlayersCoop](https://github.com/vyksav/4PlayersCoop).
 
 [Screenshots & video](#screenshots--gameplay-video) · [Installation](#clean-installation) · [Upgrading from v1.1.0](#upgrading-from-v110-larpcity-124) · [Full controls](CONTROLS.md) · [Changelog](CHANGELOG.md) · [Support](#support-and-bug-reports)
 
@@ -100,6 +100,50 @@ The menu saves these preferences to `runtime/shvi/coop.ini`. Close the game befo
 | Friendly Fire | `friendly_fire = off` | Enable teammate damage and co-op targeting with `on`. |
 | Infinite Ammo | `infinite_ammo = off` | Give P2–P4 unlimited reserve with normal reloads using `on`. |
 | P2-P4 Revive | `clone_revive = manual` | Choose **Revive** on the downed player's page or set `auto` for a five-second delay. |
+
+## LAN mode (this fork, experimental)
+
+LAN mode lets friends on the same network see each other. **Each PC runs its own copy of the game and its own save**, and the other players appear as stand-in characters that walk where they walk. It does not share the world, vehicles, NPCs, damage, missions or story progress, so everyone should stay in the same area of the map. It has **not been tested in the real game yet**: please report problems with the log lines described below.
+
+### 1. Get a build that includes LAN
+
+This fork publishes source only, so you must build it. The official release ZIP does not contain LAN mode.
+
+- **Full build (recommended).** Follow [BUILD.md](BUILD.md). From the checkout root the validation workflow produces a ZIP containing `vodka-coop.exe`, `shvi_core.dll` and `story_probe.asi` with matching hashes:
+  ~~~powershell
+  $work = Join-Path $PWD 'probe/build/validation'
+  python -B scripts/package-release.py --work $work
+  ~~~
+  Install the resulting ZIP over a VODKA v0.7.3 folder exactly as in [Clean installation](#clean-installation).
+- **Plugin only.** If you already run an official v2.0.2 install and only built `story_probe.asi`, copy it to `runtime/shvi/plugins/` and put its new SHA-256 (`Get-FileHash story_probe.asi`) in place of the old one in **both** `SHA256SUMS.txt` and `PROVENANCE.json`, otherwise `Play-Coop.cmd` refuses to start. Keep a backup of the original files. Use a plugin built from this same source tree.
+
+### 2. Configure
+
+Open `runtime/shvi/coop.ini` on **every** PC and set the same room code, plus a different name on each:
+
+~~~ini
+net_code = our-room
+net_name = Alice
+~~~
+
+An empty `net_code` makes an open room that anyone on the network can join. The code only separates rooms and is **not** encryption, so use LAN mode on networks you trust. Leave `net_mode = off`: the menu starts the session.
+
+### 3. Play
+
+1. Start the game on every PC with `Play-Coop.cmd` and wait until your character is controllable in Story Mode.
+2. Press **F8** to open the 4 PLAYERS CO-OP menu and open **LAN** (the last row).
+3. One player picks **Host a game**. The page shows this PC's address.
+4. The other players pick **Find games on the network** and select the host in the list (`Name  address  players/4`). The search lasts about 8 seconds and can be repeated.
+5. When the status shows **Connected**, the other players appear next to where they are on their own map. **Stop hosting** or **Disconnect** ends the session. The limit is 4 players: the host plus 3.
+
+### Troubleshooting
+
+- **Allow the port.** The host must accept inbound UDP port `27960` (Windows Firewall will usually ask the first time; allow private networks).
+- **No games found.** Some routers and Wi-Fi networks block broadcasts ("client isolation"). Set `net_host = <host IP>` in `coop.ini` on the joining PC and use **Join saved address** in the LAN page.
+- **Sandboxie.** The sandbox must be allowed to use the network and to broadcast.
+- **Reporting bugs.** Send the lines starting with `story_probe: LAN` from `runtime/shvi/shvi.log`, plus which step failed.
+
+More detail and how it works: [docs/LAN.md](docs/LAN.md).
 
 ## Controls at a glance
 
