@@ -115,7 +115,11 @@ This fork publishes source only, so you must build it. The official release ZIP 
   python -B scripts/package-release.py --work $work
   ~~~
   Install the resulting ZIP over a VODKA v0.7.3 folder exactly as in [Clean installation](#clean-installation).
-- **Plugin only.** If you already run an official v2.0.2 install and only built `story_probe.asi`, copy it to `runtime/shvi/plugins/` and put its new SHA-256 (`Get-FileHash story_probe.asi`) in place of the old one in **both** `SHA256SUMS.txt` and `PROVENANCE.json`, otherwise `Play-Coop.cmd` refuses to start. Keep a backup of the original files. Use a plugin built from this same source tree.
+- **Plugin only (easiest).** Download `4PlayerCoop-LAN-*-plugin.zip` from the [Releases](https://github.com/D3T3F/4PlayerCoop-LAN/releases) page of this fork. It replaces only `story_probe.asi` in an existing official v2.0.2 install. Close VODKA and the game, extract the ZIP, then run it against your VODKA v0.7.3 folder (the one with `Play-Coop.cmd`):
+  ~~~powershell
+  powershell -ExecutionPolicy Bypass -File .\Install-LanPlugin.ps1 -VodkaDir "C:\path\to\vodka-0.7.3"
+  ~~~
+  The script backs up the original files, installs the plugin, updates the hashes in `SHA256SUMS.txt` and `PROVENANCE.json` (without that `Play-Coop.cmd` refuses to start) and adds the LAN keys to `coop.ini`. To undo, run it again with `-Restore`. The same script is in `scripts/Install-LanPlugin.ps1` if you build the plugin yourself.
 
 ### 2. Configure
 
